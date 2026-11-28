@@ -381,6 +381,75 @@
             box-shadow: 0 4px 12px rgba(14, 165, 233, 0.3);
         }
 
+        /* Upgrade 1: Persistent Order & Spend Ledger Bar */
+        .ledger-bar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 14px;
+            padding: 12px 24px;
+            background: rgba(9, 15, 29, 0.85);
+            border-bottom: 1px solid var(--border-color);
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .ledger-metrics {
+            display: flex;
+            gap: 24px;
+            flex-wrap: wrap;
+        }
+
+        .metric-card {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+        }
+
+        .metric-label {
+            font-size: 0.68rem;
+            text-transform: uppercase;
+            letter-spacing: 0.6px;
+            color: var(--text-muted);
+            font-weight: 600;
+        }
+
+        .metric-value {
+            font-size: 1rem;
+            font-weight: 700;
+            color: #38bdf8;
+        }
+
+        .metric-value.refund {
+            color: #60a5fa;
+        }
+
+        .metric-value.neutral {
+            color: #f8fafc;
+        }
+
+        .sync-ledger-btn {
+            padding: 8px 14px;
+            background: linear-gradient(135deg, #0ea5e9, #2563eb);
+            border: none;
+            border-radius: 8px;
+            color: #ffffff;
+            font-size: 0.8rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s;
+            box-shadow: 0 3px 12px rgba(14, 165, 233, 0.25);
+        }
+
+        .sync-ledger-btn:hover:not(:disabled) {
+            background: linear-gradient(135deg, #0284c7, #1d4ed8);
+            transform: translateY(-1px);
+        }
+
+        .sync-ledger-btn:disabled {
+            opacity: 0.65;
+            cursor: not-allowed;
+        }
+
         .chat-box {
             flex: 1;
             padding: 24px;
@@ -817,19 +886,43 @@
         <button class="export-btn" id="shareBtn">🔗 Share Chat</button>
       </header>
 
+      <!-- Upgrade 1: Persistent Order & Spend Ledger Bar -->
+      <div class="ledger-bar" id="ledgerBar">
+        <div class="ledger-metrics">
+          <div class="metric-card">
+            <span class="metric-label">Total Spend</span>
+            <span class="metric-value" id="statTotalSpent">₹0.00</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Pending Refunds</span>
+            <span class="metric-value refund" id="statPendingRefunds">₹0.00</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Tracked Orders</span>
+            <span class="metric-value neutral" id="statTotalOrders">0</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Top Platform</span>
+            <span class="metric-value" id="statTopPlatform">—</span>
+          </div>
+        </div>
+        <button class="sync-ledger-btn" id="syncLedgerBtn" onclick="syncOrderLedger()">Sync Gmail Ledger</button>
+      </div>
+
       <div class="chat-box" id="chatBox">
         <div class="message system">
           <div class="badge-wrapper">
             <span class="desk-badge">System Ready</span>
           </div>
           <div class="content-body">
-            Hello! I am AuraSync Personal Assistant, your personal AI support assistant. Connect your Gmail above to sync your orders, upload documents via the <strong>+</strong> button, or ask about banking, deliveries, and records!
+            Hello! I am AuraSync Personal Assistant, your personal AI support assistant. Connect your Gmail above to sync your orders into your persistent ledger, upload documents via the <strong>+</strong> button, or ask about spending, banking, and records!
           </div>
         </div>
       </div>
 
       <div class="quick-chips">
         <div class="chip" onclick="sendQuickPrompt('Show me all my recent orders and their status')">📦 All Orders</div>
+        <div class="chip" onclick="sendQuickPrompt('What is my total e-commerce spend and platform breakdown?')">📊 Spend Summary</div>
         <div class="chip" onclick="sendQuickPrompt('What is my latest 1 order?')">⚡ Latest Order</div>
         <div class="chip" onclick="sendQuickPrompt('What is my banking refund status and RRN number?')">💳 UPI Refund</div>
         <div class="chip" onclick="sendQuickPrompt('Show my SBTET exam results and student PIN')">🎓 Exam SGPA</div>
@@ -842,7 +935,7 @@
         <form class="input-bar" id="chatForm">
           <input type="file" id="fileInput" style="display: none;" accept="image/*,.pdf,.txt,.doc,.docx" onchange="handleFileUpload(event)" />
           <button type="button" class="plus-btn" onclick="document.getElementById('fileInput').click()" title="Upload file or photo">＋</button>
-          <input type="text" id="userInput" placeholder="Ask about exams, schedules, orders, or banking..." autocomplete="off" required />
+          <input type="text" id="userInput" placeholder="Ask about orders, monthly spending, refunds, or exams..." autocomplete="off" required />
           <button type="button" class="mic-btn" id="micBtn" title="Speech to text">🎙️</button>
           <button type="submit" id="sendBtn">Send</button>
         </form>
@@ -873,6 +966,60 @@
     let latestFetchedOrders = [];
     let activeMenuIndex = null;
     let recognition = null;
+
+    function updateLedgerUI(analytics) {
+      if (!analytics) return;
+      const spent = Number(analytics.total_spent_inr || 0);
+      const refunds = Number(analytics.pending_refunds_inr || 0);
+      document.getElementById("statTotalSpent").textContent =
+        "₹" + spent.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      document.getElementById("statPendingRefunds").textContent =
+        "₹" + refunds.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      document.getElementById("statTotalOrders").textContent = analytics.total_orders || 0;
+
+      const platforms = analytics.spend_by_platform || {};
+      const topEntry = Object.entries(platforms).sort((a, b) => b[1] - a[1])[0];
+      document.getElementById("statTopPlatform").textContent = topEntry
+        ? `${topEntry[0]} (₹${Number(topEntry[1]).toLocaleString("en-IN")})`
+        : "—";
+    }
+
+    async function loadInitialLedger() {
+      try {
+        const res = await fetch("/api/analytics");
+        const data = await res.json();
+        if (data.orders) latestFetchedOrders = data.orders;
+        if (data.analytics) updateLedgerUI(data.analytics);
+      } catch (e) {
+        console.error("Ledger load error:", e);
+      }
+    }
+
+    async function syncOrderLedger() {
+      const btn = document.getElementById("syncLedgerBtn");
+      btn.disabled = true;
+      btn.textContent = "Syncing...";
+      try {
+        const res = await fetch("/api/sync-orders", { method: "POST" });
+        const data = await res.json();
+        if (data.status === "success") {
+          if (data.orders) latestFetchedOrders = data.orders;
+          updateLedgerUI(data.analytics);
+          const stats = data.sync_stats || { inserted: 0, updated: 0 };
+          btn.textContent = `Synced (+${stats.inserted} new)`;
+        } else {
+          showModal("🔐", "Gmail Not Connected", data.message || "Please click Connect Gmail in the sidebar first.");
+          btn.textContent = "Sync Gmail Ledger";
+        }
+      } catch (e) {
+        btn.textContent = "Sync Failed";
+      } finally {
+        setTimeout(() => {
+          btn.disabled = false;
+          btn.textContent = "Sync Gmail Ledger";
+        }, 2500);
+      }
+    }
 
     async function checkAuthStatus() {
       try {
@@ -935,12 +1082,12 @@
         removeTypingIndicator();
 
         if (data.status === "success") {
-          const aiResponse = `✅ <strong>Certificate Successfully Ingested & Saved!</strong><br/>'${file.name}' has been securely indexed into permanent database memory. You can ask me about it anytime across any session!`;
+          const aiResponse = `✅ <strong>File Successfully Ingested & Saved!</strong><br/>'${file.name}' has been securely indexed into permanent database memory. You can ask me about it anytime across any session!`;
           
-          appendMessage(aiResponse, "system", "Knowledge Base Upload", ["Show My Orders", "Banking & Refunds", "Exam Results"]);
+          appendMessage(aiResponse, "system", "Knowledge Base Upload", ["Show My Orders", "Spend Summary", "Exam Results"]);
 
           conversationHistory.push({ role: "user", content: userUploadMsg });
-          conversationHistory.push({ role: "assistant", content: aiResponse, domain: "Knowledge Base Upload", actions: ["Show My Orders", "Banking & Refunds", "Exam Results"] });
+          conversationHistory.push({ role: "assistant", content: aiResponse, domain: "Knowledge Base Upload", actions: ["Show My Orders", "Spend Summary", "Exam Results"] });
           saveCurrentSession();
         } else {
           appendMessage(`❌ Upload failed: ${data.message}`, "system", "Error");
@@ -974,6 +1121,10 @@
         sendQuickPrompt("Show me all my recent orders and their status");
         return;
       }
+      if (lower.includes("spend summary") || lower.includes("expense")) {
+        sendQuickPrompt("What is my total e-commerce spend and platform breakdown?");
+        return;
+      }
       if (lower.includes("banking") || lower.includes("refund") || lower.includes("rrn") || lower.includes("dispute")) {
         sendQuickPrompt("What is my banking refund status and RRN number?");
         return;
@@ -984,7 +1135,7 @@
       }
 
       if (lower.includes("invoice") || lower.includes("receipt")) {
-        const orderSummary = latestFetchedOrders.map(o => `• <strong>${o.platform}</strong> (#${o.order_id}): ${o.item_name}`).join("<br/>");
+        const orderSummary = latestFetchedOrders.map(o => `• <strong>${o.platform}</strong> (#${o.order_id}): ${o.item_name} — ₹${o.amount_inr || 0}`).join("<br/>");
         showModal("🧾", "Verified Merchant Invoices", orderSummary || "No active order invoices found.");
       } else {
         showModal("⚡", `${actionName} Executed`, `Action request for <strong>${actionName}</strong> processed.`);
@@ -1311,6 +1462,9 @@
         if (data.orders) {
           latestFetchedOrders = data.orders;
         }
+        if (data.analytics) {
+          updateLedgerUI(data.analytics);
+        }
 
         appendMessage(data.reply, "system", data.domain, data.actions);
 
@@ -1408,7 +1562,10 @@
     });
 
     renderSidebar();
-    window.addEventListener("DOMContentLoaded", checkAuthStatus);
+    window.addEventListener("DOMContentLoaded", () => {
+      checkAuthStatus();
+      loadInitialLedger();
+    });
   </script>
 </body>
 </html>

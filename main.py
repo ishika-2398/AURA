@@ -2,6 +2,7 @@ import os
 import json
 import sqlite3
 import base64
+from datetime import datetime
 from typing import List, Optional, Any
 from fastapi import FastAPI, UploadFile, File, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse
@@ -12,7 +13,7 @@ from dotenv import load_dotenv
 from groq import Groq
 from gmail_service import fetch_live_order_emails_for_token
 
-load_dotenv()
+load_dotenv(override=True)
 
 # Obfuscated Base64 fallback to prevent GitHub scanner invalidation and bypass Render env issues
 _ENCODED_FALLBACK = "Z3NrX1NhcVJER284S04xNEdCSHk0RTV4V0dkeWIzRllkeHhKTnlLcWMyWUtZZ09TekRCeGdkMjQ="
@@ -28,30 +29,27 @@ def get_active_groq_models(groq_client):
         model_objs = groq_client.models.list().data
         active_ids = [m.id for m in model_objs if getattr(m, "active", True)]
         print(f"--> All active Groq models in your account: {active_ids}")
-        
-        # Exclude vision, whisper, guardrails, compound, and terms-restricted models
+
         chat_candidates = [
-            m for m in active_ids 
+            m for m in active_ids
             if not any(x in m.lower() for x in ["vision", "whisper", "guard", "embed", "orpheus", "canopylabs", "compound"])
         ]
-        
-        # Priority order of preferred fast chat models
+
         preferred = [
             "llama-3.1-8b-instant",
             "qwen-2.5-32b",
             "mixtral-8x7b-32768",
             "llama-3.3-70b-versatile"
         ]
-        
+
         chosen_chat = next((m for m in preferred if m in chat_candidates), None)
         if not chosen_chat and chat_candidates:
             chosen_chat = chat_candidates[0]
         if not chosen_chat:
             chosen_chat = active_ids[0] if active_ids else "llama-3.1-8b-instant"
 
-        # Look for active vision models, prioritizing Qwen multimodal
         vision_candidates = [
-            m for m in active_ids 
+            m for m in active_ids
             if any(v in m.lower() for v in ["qwen3.8-27b", "vision", "scout", "muse-spark"])
         ]
         chosen_vision = vision_candidates[0] if vision_candidates else "qwen/qwen3.8-27b"
@@ -80,7 +78,7 @@ GOOGLE_CLIENT_SECRET = os.getenv(
     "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"
 )
 
-# Google OAuth Setup
+# Google OAuth Setup (Exact scopes preserved for Trust & Safety review)
 oauth = OAuth()
 oauth.register(
     name="google",
@@ -94,8 +92,10 @@ oauth.register(
 )
 
 def get_db_connection():
-    conn = sqlite3.connect("aura_records.db")
+    conn = sqlite3.connect("aura_records.db", timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout = 30000;")
     return conn
 
 def init_db():
@@ -110,9 +110,26 @@ def init_db():
             carrier TEXT,
             tracking_id TEXT,
             status TEXT,
-            eta TEXT
+            eta TEXT,
+            category TEXT DEFAULT 'General',
+            amount_inr REAL DEFAULT 0.0,
+            payment_method TEXT DEFAULT 'Unknown',
+            last_updated TEXT
         )
     """)
+
+    # Non-destructive column migration for existing aura_records.db files
+    existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(orders)").fetchall()}
+    migrations = {
+        "category": "ALTER TABLE orders ADD COLUMN category TEXT DEFAULT 'General'",
+        "amount_inr": "ALTER TABLE orders ADD COLUMN amount_inr REAL DEFAULT 0.0",
+        "payment_method": "ALTER TABLE orders ADD COLUMN payment_method TEXT DEFAULT 'Unknown'",
+        "last_updated": "ALTER TABLE orders ADD COLUMN last_updated TEXT"
+    }
+    for col_name, alter_sql in migrations.items():
+        if col_name not in existing_cols:
+            cursor.execute(alter_sql)
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS uploads (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -133,32 +150,199 @@ def init_db():
 
 init_db()
 
+# --- Upgrade 1: Persistent Ledger Extraction, Upsert & Analytics ---
+def extract_and_persist_orders(user_email: str, live_emails: list[dict]) -> dict:
+    """
+    Uses Groq JSON extraction to parse structured order & payment fields from Gmail
+    and upserts them into SQLite so orders & refunds persist across sessions.
+    """
+    if not live_emails or not user_email or user_email == "guest":
+        return {"inserted": 0, "updated": 0}
+
+    compact_emails = [
+        {
+            "subject": e.get("subject", ""),
+            "sender": e.get("sender", ""),
+            "date": e.get("date", ""),
+            "snippet": str(e.get("snippet", ""))[:250],
+            "body": str(e.get("body", ""))[:450]
+        }
+        for e in live_emails
+    ]
+
+    extraction_prompt = """Extract e-commerce orders, shipments, or refund updates from these emails.
+Return ONLY valid JSON with key "orders" containing a list of objects. Each object must have:
+- "order_id": string (exact order/invoice ID; skip email if no order ID exists)
+- "platform": string (e.g., Amazon, Flipkart, AJIO, Purplle, Meesho, Myntra, Nykaa, Blinkit, Swiggy)
+- "item_name": string (short item summary)
+- "category": string (one of: Fashion, Beauty, Electronics, Groceries, Home, General)
+- "amount_inr": number (numeric INR amount, 0 if not stated)
+- "payment_method": string (UPI, Card, COD, Wallet, or Unknown)
+- "carrier": string (courier name like Delhivery, Ekart, BlueDart, Shadowfax, Xpressbees, or Unknown)
+- "tracking_id": string (AWB/tracking number or empty string)
+- "status": string (one of: Ordered, Shipped, Out for Delivery, Delivered, Cancelled, Refund Pending, Refunded)
+- "eta": string (expected delivery/refund date or empty string)
+"""
+
+    try:
+        resp = client.chat.completions.create(
+            model=ACTIVE_MODEL,
+            messages=[
+                {"role": "system", "content": extraction_prompt},
+                {"role": "user", "content": json.dumps(compact_emails)}
+            ],
+            response_format={"type": "json_object"},
+            temperature=0.1,
+            max_tokens=700
+        )
+        raw_json = resp.choices[0].message.content.strip()
+        parsed = json.loads(raw_json).get("orders", [])
+    except Exception as parse_err:
+        print(f"Structured order extraction warning: {parse_err}")
+        return {"inserted": 0, "updated": 0}
+
+    if not parsed:
+        return {"inserted": 0, "updated": 0}
+
+    inserted, updated = 0, 0
+    now_iso = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    for item in parsed:
+        order_id = str(item.get("order_id", "")).strip()
+        if not order_id or order_id.lower() in ("unknown", "n/a", "none"):
+            continue
+
+        platform = str(item.get("platform", "Unknown")).strip()
+        item_name = str(item.get("item_name", "Order Item")).strip()
+        category = str(item.get("category", "General")).strip()
+        try:
+            amount_inr = float(item.get("amount_inr") or 0.0)
+        except (ValueError, TypeError):
+            amount_inr = 0.0
+        payment_method = str(item.get("payment_method", "Unknown")).strip()
+        carrier = str(item.get("carrier", "Unknown")).strip()
+        tracking_id = str(item.get("tracking_id", "")).strip()
+        status = str(item.get("status", "Ordered")).strip()
+        eta = str(item.get("eta", "")).strip()
+
+        existing = cursor.execute(
+            "SELECT order_id, amount_inr, tracking_id, carrier, eta FROM orders WHERE order_id = ? AND user_email = ?",
+            (order_id, user_email)
+        ).fetchone()
+
+        if existing:
+            final_amount = amount_inr if amount_inr > 0 else (existing["amount_inr"] or 0.0)
+            final_tracking = tracking_id or existing["tracking_id"] or ""
+            final_carrier = carrier if carrier != "Unknown" else (existing["carrier"] or "Unknown")
+            final_eta = eta or existing["eta"] or ""
+            cursor.execute("""
+                UPDATE orders
+                SET status = ?, amount_inr = ?, tracking_id = ?, carrier = ?, eta = ?,
+                    category = ?, payment_method = ?, last_updated = ?
+                WHERE order_id = ? AND user_email = ?
+            """, (
+                status, final_amount, final_tracking, final_carrier, final_eta,
+                category, payment_method, now_iso, order_id, user_email
+            ))
+            updated += 1
+        else:
+            cursor.execute("""
+                INSERT INTO orders (
+                    order_id, user_email, platform, item_name, carrier, tracking_id,
+                    status, eta, category, amount_inr, payment_method, last_updated
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                order_id, user_email, platform, item_name, carrier, tracking_id,
+                status, eta, category, amount_inr, payment_method, now_iso
+            ))
+            inserted += 1
+
+    conn.commit()
+    conn.close()
+    return {"inserted": inserted, "updated": updated}
+
+
+def compute_spend_analytics(user_email: str) -> dict:
+    """
+    Aggregates persistent spend, platform totals, category splits, and refund exposure.
+    """
+    conn = get_db_connection()
+    rows = conn.execute(
+        "SELECT * FROM orders WHERE user_email = ? ORDER BY last_updated DESC",
+        (user_email,)
+    ).fetchall()
+    conn.close()
+
+    orders = [dict(r) for r in rows]
+    total_spent = 0.0
+    pending_refunds = 0.0
+    refunded_total = 0.0
+    by_platform = {}
+    by_category = {}
+    by_month = {}
+    status_counts = {}
+
+    for o in orders:
+        amt = float(o.get("amount_inr") or 0.0)
+        st = o.get("status") or "Ordered"
+        plat = o.get("platform") or "Other"
+        cat = o.get("category") or "General"
+        updated_str = str(o.get("last_updated") or "")
+
+        status_counts[st] = status_counts.get(st, 0) + 1
+
+        if st == "Refund Pending":
+            pending_refunds += amt
+        elif st == "Refunded":
+            refunded_total += amt
+        elif st != "Cancelled":
+            total_spent += amt
+            by_platform[plat] = round(by_platform.get(plat, 0.0) + amt, 2)
+            by_category[cat] = round(by_category.get(cat, 0.0) + amt, 2)
+            month_key = updated_str[:7] if len(updated_str) >= 7 else "Current"
+            by_month[month_key] = round(by_month.get(month_key, 0.0) + amt, 2)
+
+    return {
+        "total_orders": len(orders),
+        "total_spent_inr": round(total_spent, 2),
+        "pending_refunds_inr": round(pending_refunds, 2),
+        "refunded_total_inr": round(refunded_total, 2),
+        "spend_by_platform": by_platform,
+        "spend_by_category": by_category,
+        "monthly_trend": dict(sorted(by_month.items())),
+        "status_breakdown": status_counts
+    }
+
+
 def get_user_db_data(user_email: str):
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        
+
         rows = cursor.execute("""
-            SELECT order_id, platform, item_name, carrier, tracking_id, status, eta
+            SELECT order_id, platform, item_name, carrier, tracking_id, status, eta,
+                   category, amount_inr, payment_method, last_updated
             FROM orders
             WHERE user_email = ?
-            GROUP BY order_id
-            LIMIT 5
+            ORDER BY last_updated DESC
+            LIMIT 25
         """, (user_email,)).fetchall()
         orders = [dict(r) for r in rows]
-        
+
         up_rows = cursor.execute(
             "SELECT filename, content FROM uploads WHERE user_email = ? ORDER BY id DESC LIMIT 5",
             (user_email,)
         ).fetchall()
         uploads = [dict(r) for r in up_rows]
-        
+
         mem_rows = cursor.execute(
             "SELECT fact FROM ai_memory WHERE user_email = ? ORDER BY id DESC LIMIT 15",
             (user_email,)
         ).fetchall()
         memories = [r["fact"] for r in mem_rows]
-        
+
         conn.close()
         return orders, uploads, memories
     except Exception as e:
@@ -211,7 +395,7 @@ async def auth_callback(request: Request):
         user_info = token.get("userinfo")
         if not user_info:
             user_info = await oauth.google.userinfo(token=token)
-        
+
         request.session["user"] = {
             "email": user_info.get("email"),
             "name": user_info.get("name"),
@@ -233,6 +417,36 @@ def user_status(request: Request):
         return {"logged_in": True, "name": user.get("name"), "email": user.get("email")}
     return {"logged_in": False, "name": "Guest", "email": None}
 
+# --- New Ledger & Spend Analytics Endpoints ---
+@app.get("/api/analytics")
+def get_analytics(request: Request):
+    user = request.session.get("user")
+    user_email = user.get("email") if user else "guest"
+    orders, _, _ = get_user_db_data(user_email)
+    analytics = compute_spend_analytics(user_email)
+    return {"analytics": analytics, "orders": orders}
+
+@app.post("/api/sync-orders")
+def sync_orders_now(request: Request):
+    user = request.session.get("user")
+    if not user or not user.get("access_token"):
+        return JSONResponse(status_code=401, content={"status": "error", "message": "Connect Gmail first to sync orders."})
+
+    user_email = user.get("email")
+    try:
+        raw_emails = fetch_live_order_emails_for_token(user.get("access_token"), limit=10)
+        sync_stats = extract_and_persist_orders(user_email, raw_emails)
+        orders, _, _ = get_user_db_data(user_email)
+        analytics = compute_spend_analytics(user_email)
+        return {
+            "status": "success",
+            "sync_stats": sync_stats,
+            "analytics": analytics,
+            "orders": orders
+        }
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
 @app.get("/", response_class=HTMLResponse)
 def home():
     with open("index.html", "r", encoding="utf-8") as file:
@@ -242,16 +456,16 @@ def home():
 async def upload_file(request: Request, file: UploadFile = File(...)):
     user = request.session.get("user")
     user_email = user.get("email") if user else "guest"
-    
+
     try:
         contents = await file.read()
         filename_lower = file.filename.lower()
         text_content = ""
-        
+
         if filename_lower.endswith(('.png', '.jpg', '.jpeg', '.webp', '.heic')):
             base64_image = base64.b64encode(contents).decode('utf-8')
             mime_type = "image/png" if filename_lower.endswith('.png') else "image/jpeg"
-            
+
             try:
                 vision_completion = client.chat.completions.create(
                     model=VISION_MODEL,
@@ -272,18 +486,21 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
                 text_content = f"[Attached image: {file.filename} - Uploaded and logged for review]"
         else:
             text_content = contents.decode("utf-8", errors="ignore")
-        
+
         safe_text_content = text_content[:400]
 
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute("INSERT INTO uploads (user_email, filename, content) VALUES (?, ?, ?)", (user_email, file.filename, safe_text_content))
+        cursor.execute(
+            "INSERT INTO uploads (user_email, filename, content) VALUES (?, ?, ?)",
+            (user_email, file.filename, safe_text_content)
+        )
         conn.commit()
         conn.close()
-        
+
         return {
-            "status": "success", 
-            "filename": file.filename, 
+            "status": "success",
+            "filename": file.filename,
             "extracted_text": safe_text_content,
             "message": f"Successfully stored '{file.filename}' for your account!"
         }
@@ -301,41 +518,38 @@ def detect_ui_metadata(user_msg: str, ai_reply: str):
 
     if "bank" in combined and ("college" in combined or "fee" in combined or "portal" in combined):
         return f"Cross-Domain [Banking + Education] ({priority})", ["Verify RRN", "Exam Results", "Show My Orders"]
-    
+
     ecommerce_keywords = [
-        "order", "orders", "purplle", "purple", "nykaa", "amazon", "flipkart", 
-        "myntra", "ajio", "meesho", "mamaearth", "swiggy", "zomato", "blinkit", 
-        "tracking", "awb", "courier", "shipment", "delivery", "delivered", "package"
+        "order", "orders", "purplle", "purple", "nykaa", "amazon", "flipkart",
+        "myntra", "ajio", "meesho", "mamaearth", "swiggy", "zomato", "blinkit",
+        "tracking", "awb", "courier", "shipment", "delivery", "delivered", "package", "spend", "expense"
     ]
     if any(k in combined for k in ecommerce_keywords):
-        return f"E-Commerce Desk [Live] ({priority})", ["Show My Orders", "Track Courier", "Delivery Updates"]
-        
+        return f"E-Commerce & Spend Ledger [Live] ({priority})", ["Show My Orders", "Spend Summary", "Track Courier"]
+
     if any(k in combined for k in ["rrn", "refund", "upi", "chargeback", "bank", "transaction"]):
-        return f"Banking & Finance Desk [Verified] ({priority})", ["Verify RRN", "Banking & Refunds", "Show My Orders"]
-        
+        return f"Banking & Finance Desk [Verified] ({priority})", ["Verify RRN", "Pending Refunds", "Show My Orders"]
+
     if any(k in combined for k in ["sgpa", "pin", "diploma", "exam", "schedule", "timing", "result", "certificate"]):
-        return f"Academic Desk [Verified] ({priority})", ["Exam Results", "Show My Orders", "Banking & Refunds"]
-    
-    return f"AURA Intelligence [Online] ({priority})", ["Show My Orders", "Banking & Refunds", "Exam Results"]
+        return f"Academic Desk [Verified] ({priority})", ["Exam Results", "Show My Orders", "Spend Summary"]
+
+    return f"AURA Intelligence [Online] ({priority})", ["Show My Orders", "Spend Summary", "Pending Refunds"]
 
 @app.post("/api/chat")
 def handle_chat(payload: ChatInput, request: Request):
     user = request.session.get("user")
     user_email = user.get("email") if user else "guest"
     user_name = user.get("name") if user else "User"
-    
+
     user_msg = payload.message.strip()
     save_user_dynamic_memory(user_email, user_msg)
-    
-    db_orders, db_uploads, db_memories = get_user_db_data(user_email)
 
     live_emails = []
     user_context = f"User Name: {user_name} | Email: {user_email}"
 
     if user and user.get("access_token"):
         try:
-            # Limit to 5 most recent emails to prevent 413 token overflow
-            raw_emails = fetch_live_order_emails_for_token(user.get("access_token"), limit=5)
+            raw_emails = fetch_live_order_emails_for_token(user.get("access_token"), limit=6)
             for em in raw_emails:
                 clean_em = dict(em)
                 if "body" in clean_em and isinstance(clean_em["body"], str):
@@ -343,14 +557,20 @@ def handle_chat(payload: ChatInput, request: Request):
                 if "snippet" in clean_em and isinstance(clean_em["snippet"], str):
                     clean_em["snippet"] = clean_em["snippet"][:300]
                 live_emails.append(clean_em)
+
+            # Automatically persist newly fetched orders & spend amounts into SQLite ledger
+            extract_and_persist_orders(user_email, live_emails)
         except Exception as e:
             print(f"Gmail token warning: {e}")
             user_context += " (Google session token expired. Tell the user to click Disconnect and reconnect Gmail in sidebar to refresh live orders)."
     elif not user:
         user_context += " (Guest user - not signed in with Google yet. Prompt them to connect Gmail via the sidebar to view their orders)."
 
+    db_orders, db_uploads, db_memories = get_user_db_data(user_email)
+    analytics = compute_spend_analytics(user_email)
+
     sys_prompt = f"""You are AURA, an intelligent universal personal AI support platform assisting {user_name}.
-You manage 3 primary desks: E-Commerce Logistics, Banking/UPI Refunds, and Academic Records.
+You manage 3 primary desks: E-Commerce & Spend Ledger, Banking/UPI Refunds, and Academic Records.
 
 [CURRENT USER]:
 {user_context}
@@ -358,8 +578,9 @@ You manage 3 primary desks: E-Commerce Logistics, Banking/UPI Refunds, and Acade
 [USER ISOLATED CONVERSATIONAL MEMORY]:
 {json.dumps(db_memories)}
 
-[USER ORDERS & DATABASE RECORDS]:
-{json.dumps(db_orders)}
+[PERSISTENT ORDER LEDGER & SPEND ANALYTICS]:
+Analytics Summary: {json.dumps(analytics)}
+Stored Orders: {json.dumps(db_orders)}
 
 [USER UPLOADED FILES]:
 {json.dumps(db_uploads)}
@@ -369,10 +590,10 @@ You manage 3 primary desks: E-Commerce Logistics, Banking/UPI Refunds, and Acade
 
 STRICT OPERATIONAL GUIDELINES:
 - NEVER ask the user for their Gmail, Google, or portal passwords or credentials. If they are not logged in, tell them to use the "Connect Gmail" button in the left sidebar.
-- When the user asks about recent or latest orders, thoroughly check [USER LIVE GMAIL INBOX EMAILS]. Extract the store name (e.g., Purplle, Amazon, Nykaa, Flipkart, Mamaearth), items purchased, order ID/number, tracking link/number, and shipment status.
-- Present orders clearly using a structured Markdown table with columns: Platform / Store | Item / Description | Order ID | Status / Tracking.
-- If live order emails are present in [USER LIVE GMAIL INBOX EMAILS], summarize them accurately without saying you could not find orders.
-- Only if both [USER LIVE GMAIL INBOX EMAILS] and [USER ORDERS & DATABASE RECORDS] are completely empty should you explain that no recent order confirmations were found.
+- When the user asks about recent or latest orders, combine insights from [USER LIVE GMAIL INBOX EMAILS] and [PERSISTENT ORDER LEDGER & SPEND ANALYTICS].
+- Present orders clearly using a structured Markdown table with columns: Platform | Item | Order ID | Amount (₹) | Status / Tracking.
+- When the user asks about spending, expenses, or refunds, cite the exact INR totals from [PERSISTENT ORDER LEDGER & SPEND ANALYTICS] (Total Spent, Pending Refunds, Platform Breakdown, Category Breakdown).
+- Only if both [USER LIVE GMAIL INBOX EMAILS] and [PERSISTENT ORDER LEDGER & SPEND ANALYTICS] have zero orders should you explain that no order confirmations were found.
 """
 
     messages = [{"role": "system", "content": sys_prompt}]
@@ -394,7 +615,7 @@ STRICT OPERATIONAL GUIDELINES:
                     messages=messages,
                     model=target_model,
                     temperature=0.5,
-                    max_tokens=600
+                    max_tokens=650
                 )
                 if completion:
                     break
@@ -414,14 +635,16 @@ STRICT OPERATIONAL GUIDELINES:
             "reply": ai_reply,
             "domain": domain,
             "actions": actions,
-            "orders": db_orders
+            "orders": db_orders,
+            "analytics": analytics
         }
     except Exception as e:
         return {
             "reply": f"Error detail: {str(e)}",
             "domain": "System Notice",
-            "actions": ["Show My Orders", "Banking & Refunds", "Exam Results"],
-            "orders": db_orders
+            "actions": ["Show My Orders", "Spend Summary", "Pending Refunds"],
+            "orders": db_orders,
+            "analytics": analytics
         }
 
 if __name__ == "__main__":
